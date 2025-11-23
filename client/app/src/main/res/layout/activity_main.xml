@@ -85,13 +85,7 @@
                 android:textColor="#FFFFFF"
                 android:layout_marginStart="8dp"/>
 
-            <RadioButton
-                android:id="@+id/res_4k"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="4K"
-                android:textColor="#FFFFFF"
-                android:layout_marginStart="8dp"/>
+
         </RadioGroup>
     </LinearLayout>
 

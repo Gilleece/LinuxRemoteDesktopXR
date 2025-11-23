@@ -316,9 +316,6 @@ class MainActivity : AppCompatActivity() {
         } else if (selectedId == R.id.res_1440p) {
             reqWidth = 2560
             reqHeight = 1440
-        } else if (selectedId == R.id.res_4k) {
-            reqWidth = 3840
-            reqHeight = 2160
         }
         // If native (default), keep 0
         

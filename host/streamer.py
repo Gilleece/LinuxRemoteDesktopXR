@@ -69,7 +69,10 @@ class WebRTCStreamer:
         self.mouse_listener = None
         self.cursor_packet_count = 0
         self.last_cursor_time = 0
-        self.display_manager = DisplayManager(resolution_strategy=config.get('resolution_strategy', 'resize_display'))
+        self.display_manager = DisplayManager(
+            resolution_strategy=config.get('resolution_strategy', 'resize_display'),
+            virtual_output=config.get('virtual_output_name', 'HDMI-1')
+        )
         self.running = True
         self.target_bitrate = config.get('start_bitrate', 5000)
         self.min_bitrate = config.get('min_bitrate', 2000)
@@ -142,7 +145,19 @@ class WebRTCStreamer:
                         width = req_width
                         height = req_height
                         logger.info(f"Client requested {width}x{height}")
-                        if self.display_manager.create_and_set_mode(width, height):
+                        
+                        if self.config.get('resolution_strategy') == 'virtual_display':
+                            # Use virtual display logic
+                            if self.display_manager.setup_virtual_display(width, height):
+                                time.sleep(2) # Wait for X11 to settle
+                                # Debug: Log xrandr state to see what's happening
+                                try:
+                                    xrandr_state = subprocess.check_output(["xrandr"]).decode("utf-8")
+                                    logger.info(f"XRandR State after virtual switch:\n{xrandr_state}")
+                                except:
+                                    pass
+                                self.update_screen_resolution()
+                        elif self.display_manager.create_and_set_mode(width, height):
                             time.sleep(2)
                             self.update_screen_resolution()
                     
