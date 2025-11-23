@@ -42,7 +42,7 @@
             <!-- Quest 2D Window Configuration -->
             <!-- Increase resolution to 2560x1440 for better clarity -->
             <meta-data android:name="com.oculus.vrshell.desktop_mode_dims" android:value="1280x720"/>
-            <meta-data android:name="com.oculus.vrshell.desktop_dpi" android:value="480"/>
+            <meta-data android:name="com.oculus.vrshell.desktop_dpi" android:value="240"/>
             <meta-data android:name="com.oculus.vrshell.free_form_window" android:value="true"/>
             
             <layout

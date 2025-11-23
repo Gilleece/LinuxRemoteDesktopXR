@@ -12,6 +12,7 @@ import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import android.view.Choreographer
 import org.java_websocket.client.WebSocketClient
 import org.java_websocket.handshake.ServerHandshake
 import org.json.JSONObject
@@ -30,7 +31,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
     private lateinit var inputLayout: View
-    private lateinit var resolutionGroup: RadioGroup
+    // private lateinit var resolutionGroup: RadioGroup
     
     // WebRTC & Network
     private lateinit var peerConnectionFactory: PeerConnectionFactory
@@ -43,7 +44,7 @@ class MainActivity : AppCompatActivity() {
     private var streamHeight = 1080
     private var lastNormX = 0.5f
     private var lastNormY = 0.5f
-
+    
     private val hideUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val hideUiRunnable = Runnable {
         inputLayout.animate().alpha(0f).setDuration(500).withEndAction {
@@ -62,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         connectButton = findViewById(R.id.connect_button)
         disconnectButton = findViewById(R.id.disconnect_button)
         inputLayout = findViewById(R.id.input_layout)
-        resolutionGroup = findViewById(R.id.resolution_group)
+        // resolutionGroup = findViewById(R.id.resolution_group)
         
         // Button Listeners
         connectButton.setOnClickListener {
@@ -149,13 +150,13 @@ class MainActivity : AppCompatActivity() {
             connectButton.visibility = View.GONE
             disconnectButton.visibility = View.VISIBLE
             ipInput.isEnabled = false
-            resolutionGroup.visibility = View.GONE
+            // resolutionGroup.visibility = View.GONE
             resetHideTimer()
         } else {
             connectButton.visibility = View.VISIBLE
             disconnectButton.visibility = View.GONE
             ipInput.isEnabled = true
-            resolutionGroup.visibility = View.VISIBLE
+            // resolutionGroup.visibility = View.VISIBLE
             cursorView.visibility = View.GONE
         }
     }
@@ -239,6 +240,7 @@ class MainActivity : AppCompatActivity() {
                         if (data.remaining() == 8) {
                             val normX = data.getFloat()
                             val normY = data.getFloat()
+                            Log.d(TAG, "Received cursor: $normX, $normY")
                             runOnUiThread {
                                 updateCursorPosition(normX, normY)
                             }
@@ -302,18 +304,9 @@ class MainActivity : AppCompatActivity() {
         webSocketClient = object : WebSocketClient(uri) {
             override fun onOpen(handshakedata: ServerHandshake?) {
                 Log.d(TAG, "WebSocket Connected")
-                
-                // Determine resolution
-                val selectedId = resolutionGroup.checkedRadioButtonId
-                var width = 1920
-                var height = 1080
-                
-                when (selectedId) {
-                    R.id.res_1080p -> { width = 1920; height = 1080 }
-                    R.id.res_1440p -> { width = 2560; height = 1440 }
-                    R.id.res_1440p_uw -> { width = 3440; height = 1440 }
-                    R.id.res_4k -> { width = 3840; height = 2160 }
-                }
+                // Request native resolution (Host will ignore this and use its current res)
+                var width = 0
+                var height = 0
                 
                 streamWidth = width
                 streamHeight = height

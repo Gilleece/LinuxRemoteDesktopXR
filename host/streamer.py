@@ -7,6 +7,7 @@ import time
 import threading
 import struct
 import os
+import subprocess
 
 from pynput import mouse
 
@@ -17,7 +18,7 @@ gi.require_version('GstSdp', '1.0')
 try:
     gi.require_version('Gdk', '3.0')
 except ValueError:
-    pass # Might be already loaded or not needed if Gtk is used
+    pass 
 from gi.repository import Gst, GstWebRTC, GstSdp, GLib, Gdk
 
 from aiohttp import ClientSession
@@ -26,6 +27,30 @@ from display_manager import DisplayManager
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+def detect_hardware():
+    """
+    Probes system for available hardware encoding capabilities.
+    Returns: 'NVIDIA', 'INTEL', 'AMD', or 'SOFTWARE'
+    """
+    # 1. Check for NVIDIA
+    try:
+        subprocess.check_call(['nvidia-smi'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 'NVIDIA'
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+
+    # 2. Check for VAAPI (Intel/AMD)
+    try:
+        vainfo = subprocess.check_output(['vainfo'], stderr=subprocess.STDOUT).decode()
+        if "VAEntrypointEncSlice" in vainfo:
+            if "Intel" in vainfo or "iHD" in vainfo:
+                return 'INTEL'
+            return 'AMD'
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+
+    return 'SOFTWARE'
 
 class WebRTCStreamer:
     def __init__(self, signaling_url):
@@ -41,6 +66,7 @@ class WebRTCStreamer:
         self.data_channel = None
         self.mouse_listener = None
         self.cursor_packet_count = 0
+        self.last_cursor_time = 0
         self.display_manager = DisplayManager()
         self.running = True
         
@@ -48,12 +74,17 @@ class WebRTCStreamer:
         self.update_screen_resolution()
 
     def update_screen_resolution(self):
-        display = Gdk.Display.get_default()
-        monitor = display.get_primary_monitor()
-        geometry = monitor.get_geometry()
-        self.screen_width = geometry.width
-        self.screen_height = geometry.height
-        logger.info(f"Screen resolution: {self.screen_width}x{self.screen_height}")
+        try:
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor()
+            geometry = monitor.get_geometry()
+            self.screen_width = geometry.width
+            self.screen_height = geometry.height
+            logger.info(f"Screen resolution: {self.screen_width}x{self.screen_height}")
+        except Exception as e:
+            logger.warning(f"Failed to get screen resolution: {e}")
+            self.screen_width = 1920
+            self.screen_height = 1080
 
     def start_glib_loop(self):
         self.glib_loop.run()
@@ -87,34 +118,17 @@ class WebRTCStreamer:
                 elif msg_type == 'registered':
                     logger.info("Registered as host.")
                 elif msg_type == 'client_connected':
-                    width = data.get('width', 1920)
-                    height = data.get('height', 1080)
-                    logger.info(f"Client connected. Switching resolution to {width}x{height} and creating offer...")
+                    logger.info(f"Client connected. Using native resolution {self.screen_width}x{self.screen_height}...")
                     
-                    # Switch resolution
-                    if self.display_manager.create_and_set_mode(width, height):
-                        # Give X11 a moment to settle?
-                        time.sleep(2) # Increased sleep time
-                        self.update_screen_resolution()
-                    
-                    # We might need to restart the pipeline or at least ximagesrc to pick up the new resolution?
-                    # ximagesrc usually adapts, but let's see.
-                    # If the pipeline was already running (it is, in PLAYING state), changing resolution might cause error.
-                    # We should probably pause/stop pipeline, change resolution, then restart/resume.
-                    
+                    # Restart pipeline to ensure clean state
                     self.pipeline.set_state(Gst.State.NULL)
                     time.sleep(0.5)
                     self.pipeline.set_state(Gst.State.PLAYING)
                     
-                    # Re-create data channel since we restarted pipeline? 
-                    # Actually webrtcbin is reset too.
-                    # We need to wait for it to be ready again?
-                    # But we are about to create an offer.
-                    
                     # Wait a bit for pipeline to start up
                     time.sleep(1)
                     
-                    # Re-create data channel
+                    # Create data channel (Reliable for cursor)
                     self.webrtcbin.emit('create-data-channel', 'cursor', None)
 
                     promise = Gst.Promise.new_with_change_func(self.on_offer_created, None, None)
@@ -169,7 +183,6 @@ class WebRTCStreamer:
             logger.error("Failed to set remote description")
 
     def handle_ice_candidate(self, candidate, sdp_mid, sdp_mline_index):
-        # Try with 3 args first, if fails, try with 2 (older GStreamer)
         try:
             self.webrtcbin.emit('add-ice-candidate', sdp_mline_index, sdp_mid, candidate)
         except TypeError:
@@ -181,7 +194,7 @@ class WebRTCStreamer:
             self.ws.send_json({
                 'type': 'ice-candidate',
                 'candidate': candidate,
-                'sdpMid': "video0", # Assuming video0 for now
+                'sdpMid': "video0",
                 'sdpMLineIndex': mline_index
             }),
             self.loop
@@ -216,103 +229,158 @@ class WebRTCStreamer:
         self.mouse_listener.start()
 
     def on_mouse_move(self, x, y):
+        current_time = time.time()
+        # Throttle to ~120Hz (8.33ms)
+        if current_time - self.last_cursor_time < 0.008:
+            return
+
         if self.data_channel and self.data_channel.get_property('ready-state') == GstWebRTC.WebRTCDataChannelState.OPEN:
-            # Normalize coordinates
+            self.last_cursor_time = current_time
+            
             norm_x = x / self.screen_width
             norm_y = y / self.screen_height
             
-            # Send norm_x, norm_y as 4-byte floats (big endian)
             data = struct.pack('>ff', float(norm_x), float(norm_y))
-            
-            # GStreamer Data Channel send_string or send_data?
-            # In python gi, it's often send_string for text, but for binary...
-            # We need to create a GBytes
             gbytes = GLib.Bytes.new(data)
             self.data_channel.emit('send-data', gbytes)
             
             self.cursor_packet_count += 1
             if self.cursor_packet_count % 60 == 0:
-                # print(f"Sent cursor data: {x}, {y} ({norm_x:.2f}, {norm_y:.2f})")
+                # logger.info(f"Sent cursor data: {x}, {y}")
                 pass
 
     def build_pipeline(self):
         self.pipeline = Gst.Pipeline.new("pipeline")
+        vendor = detect_hardware()
+        logger.info(f"Detected Hardware Vendor: {vendor}")
 
+        # Common Source: ximagesrc with damage disabled for smooth latency
+        # show-pointer=True because local cursor is unreliable
+        source_str = "ximagesrc use-damage=0 show-pointer=true ! videoconvert ! "
+        
+        encoder_str = ""
+        if vendor == 'NVIDIA':
+            # NVENC
+            encoder_str = (
+                "video/x-raw,format=NV12 ! nvvideoconvert ! "
+                "nvh264enc preset=low-latency-hq zerolatency=true bframes=0 bitrate=5000 ! "
+                "video/x-h264,profile=high-4:4:4"
+            )
+        elif vendor == 'INTEL':
+            # VAAPI (Intel)
+            # Use vaapipostproc for scaling/conversion if possible, or rely on videoconvert
+            # We use videoconvert -> capsfilter(RGBA) -> vaapipostproc -> vaapih264enc based on previous success
+            encoder_str = (
+                "video/x-raw,format=RGBA ! vaapipostproc ! "
+                "vaapih264enc rate-control=cbr bitrate=5000 keyframe-period=30 ! "
+                "video/x-h264,profile=high"
+            )
+        elif vendor == 'AMD':
+            # VAAPI (AMD)
+            encoder_str = (
+                "video/x-raw,format=RGBA ! vaapipostproc ! "
+                "vaapih264enc rate-control=cbr bitrate=5000 keyframe-period=30 ! "
+                "video/x-h264,profile=high"
+            )
+        else: # SOFTWARE
+            # x264: Fallback
+            # Ensure format is compatible (I420)
+            encoder_str = (
+                "video/x-raw,format=I420 ! "
+                "x264enc tune=zerolatency speed-preset=ultrafast bitrate=5000 key-int-max=30 ! "
+                "video/x-h264,profile=high"
+            )
+
+        # Queue for buffering (prevent client starvation)
+        queue_str = "queue max-size-buffers=3 ! "
+
+        # WebRTC Sink
+        # We need to construct the pipeline string and parse it, OR build elements manually.
+        # Building manually is safer for signal connection.
+        # But the user provided a string-based logic.
+        # Let's use gst_parse_launch syntax but add webrtcbin manually?
+        # No, let's build manually to match the class structure.
+        
+        # Re-implementing manual build based on vendor logic:
+        
         try:
             ximagesrc = Gst.ElementFactory.make("ximagesrc", "ximagesrc0")
-            ximagesrc.set_property("use-damage", False) # Required for capturing the full screen
+            ximagesrc.set_property("use-damage", False)
+            ximagesrc.set_property("show-pointer", True)
 
             videoconvert = Gst.ElementFactory.make("videoconvert", "videoconvert0")
             
-            # Add videorate to enforce stable framerate
-            videorate = Gst.ElementFactory.make("videorate", "videorate0")
-            
-            # Add capsfilter to ensure compatible format for VAAPI (NV12 is standard) and enforce 30fps
-            capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
-            caps = Gst.Caps.from_string("video/x-raw,framerate=30/1") 
-            capsfilter.set_property("caps", caps)
-            
-            # Add vaapipostproc for hardware accelerated color conversion/scaling if possible
-            # This helps offload CPU from videoconvert
-            try:
-                vaapipostproc = Gst.ElementFactory.make("vaapipostproc", "vaapipostproc0")
-            except:
-                vaapipostproc = None
-                logger.warning("vaapipostproc not found, using software conversion only")
-
-            # Configure queue to be leaky to prevent freezing/buffering
+            # Queue
             queue = Gst.ElementFactory.make("queue", "queue0")
-            queue.set_property("max-size-buffers", 1)
-            queue.set_property("leaky", 2) # 2 = downstream (drop new buffers if full)
+            queue.set_property("max-size-buffers", 3)
 
-            # Configure encoder for better quality
-            vaapih264enc = Gst.ElementFactory.make("vaapih264enc", "vaapih264enc0")
-            vaapih264enc.set_property("bitrate", 30000) # 30 Mbps for high quality
-            # vaapih264enc.set_property("rate-control", 2) # CBR
-            vaapih264enc.set_property("keyframe-period", 10) # Keyframe every 10 frames
+            elements = [ximagesrc, videoconvert]
             
+            # Encoder selection
+            if vendor in ['INTEL', 'AMD']:
+                # VAAPI path
+                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
+                caps = Gst.Caps.from_string("video/x-raw,format=RGBA") # Optimized path
+                capsfilter.set_property("caps", caps)
+                
+                vaapipostproc = Gst.ElementFactory.make("vaapipostproc", "vaapipostproc0")
+                
+                vaapih264enc = Gst.ElementFactory.make("vaapih264enc", "vaapih264enc0")
+                vaapih264enc.set_property("bitrate", 5000)
+                vaapih264enc.set_property("rate-control", 2) # CBR
+                vaapih264enc.set_property("keyframe-period", 30)
+                
+                elements.extend([capsfilter, vaapipostproc, queue, vaapih264enc])
+                
+            elif vendor == 'NVIDIA':
+                # NVENC path (simplified)
+                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
+                caps = Gst.Caps.from_string("video/x-raw,format=NV12")
+                capsfilter.set_property("caps", caps)
+                
+                nvvideoconvert = Gst.ElementFactory.make("nvvideoconvert", "nvvideoconvert0")
+                
+                nvh264enc = Gst.ElementFactory.make("nvh264enc", "nvh264enc0")
+                nvh264enc.set_property("bitrate", 5000)
+                nvh264enc.set_property("zerolatency", True)
+                nvh264enc.set_property("preset", "low-latency-hq")
+                
+                elements.extend([capsfilter, nvvideoconvert, queue, nvh264enc])
+                
+            else: # SOFTWARE
+                # x264 path
+                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
+                caps = Gst.Caps.from_string("video/x-raw,format=I420")
+                capsfilter.set_property("caps", caps)
+                
+                x264enc = Gst.ElementFactory.make("x264enc", "x264enc0")
+                x264enc.set_property("bitrate", 5000)
+                x264enc.set_property("tune", "zerolatency")
+                x264enc.set_property("speed-preset", "ultrafast")
+                x264enc.set_property("key-int-max", 30)
+                
+                elements.extend([capsfilter, queue, x264enc])
+
+            # Common Payloader and WebRTCBin
             rtph264pay = Gst.ElementFactory.make("rtph264pay", "rtph264pay0")
-            rtph264pay.set_property("config-interval", 1) # Send SPS/PPS every keyframe
+            rtph264pay.set_property("config-interval", 1)
+            rtph264pay.set_property("mtu", 1400)
             
             self.webrtcbin = Gst.ElementFactory.make("webrtcbin", "sendrecv")
             self.webrtcbin.set_property("bundle-policy", "max-bundle")
             self.webrtcbin.set_property("stun-server", "stun://stun.l.google.com:19302")
             
-            elements = [ximagesrc, videoconvert, videorate, capsfilter]
-            if vaapipostproc:
-                elements.append(vaapipostproc)
-            elements.extend([queue, vaapih264enc, rtph264pay, self.webrtcbin])
+            elements.extend([rtph264pay, self.webrtcbin])
 
+            # Add all elements
             for elem in elements:
                 self.pipeline.add(elem)
 
-            if not ximagesrc.link(videoconvert):
-                logger.error("Failed to link ximagesrc to videoconvert")
-                return
-            if not videoconvert.link(videorate):
-                logger.error("Failed to link videoconvert to videorate")
-                return
-            if not videorate.link(capsfilter):
-                logger.error("Failed to link videorate to capsfilter")
-                return
-            
-            last_elem = capsfilter
-            if vaapipostproc:
-                if not capsfilter.link(vaapipostproc):
-                    logger.error("Failed to link capsfilter to vaapipostproc")
+            # Link elements
+            for i in range(len(elements) - 1):
+                if not elements[i].link(elements[i+1]):
+                    logger.error(f"Failed to link element {elements[i].get_name()} to {elements[i+1].get_name()}")
                     return
-                last_elem = vaapipostproc
-            
-            if not last_elem.link(queue):
-                logger.error("Failed to link to queue")
-                return
-            if not queue.link(vaapih264enc):
-                logger.error("Failed to link queue to vaapih264enc")
-                return
-            if not vaapih264enc.link(rtph264pay):
-                logger.error("Failed to link vaapih264enc to rtph264pay")
-                return
-            rtph264pay.link(self.webrtcbin)
 
         except (Exception, GLib.GError) as e:
             logger.error(f"Failed to build pipeline: {e}")
@@ -323,8 +391,7 @@ class WebRTCStreamer:
         self.webrtcbin.connect('on-data-channel', self.on_data_channel)
         self.webrtcbin.connect('notify::ice-connection-state', self.on_ice_connection_state_notify)
         
-        # Moved create-data-channel to start() to ensure element is ready
-        
+        # FPS Probe
         rtppay_src_pad = rtph264pay.get_static_pad('src')
         rtppay_src_pad.add_probe(Gst.PadProbeType.BUFFER, self.fps_probe, None)
 
@@ -361,14 +428,6 @@ class WebRTCStreamer:
         
         self.pipeline.set_state(Gst.State.PLAYING)
         logger.info("Pipeline started")
-        
-        # Create data channel after pipeline is playing to avoid assertion errors
-        # self.webrtcbin.emit('create-data-channel', 'cursor', None) 
-        # Defer data channel creation until we actually connect? 
-        # Or just create it here and hope it persists through restart? 
-        # If we restart pipeline in client_connected, this one is lost anyway.
-        # So let's just leave it here for initial state, but handle re-creation later.
-        self.webrtcbin.emit('create-data-channel', 'cursor', None)
         
         # Start GLib loop in a separate thread
         t = threading.Thread(target=self.start_glib_loop)
