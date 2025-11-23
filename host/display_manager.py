@@ -49,43 +49,29 @@ class DisplayManager:
         self.created_mode_name = mode_name
 
         try:
-            # 1. Generate modeline using cvt
-            cvt_out = subprocess.check_output(["cvt", str(width), str(height), str(refresh_rate)]).decode("utf-8")
-            # Example output: "Modeline \"1920x1080_60.00\"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync"
-            modeline = re.search(r"Modeline\s+\".*?\"\s+(.*)", cvt_out).group(1)
+            # Instead of creating a new mode (which might fail on laptop panels),
+            # we use --scale-from and --panning to force the framebuffer size.
+            # This keeps the physical output at its native resolution (e.g. 1536x1024)
+            # but renders a desktop of the requested size (e.g. 2560x1440).
             
-            # 2. Create new mode
-            logger.info(f"Creating new mode: {mode_name} with params {modeline}")
-            try:
-                subprocess.check_call(["xrandr", "--newmode", mode_name] + modeline.split())
-            except subprocess.CalledProcessError:
-                logger.warning(f"Mode {mode_name} might already exist, continuing...")
-
-            # 3. Add mode to output
-            logger.info(f"Adding mode {mode_name} to {output_name}")
-            subprocess.check_call(["xrandr", "--addmode", output_name, mode_name])
-
-            # 4. Set mode
-            logger.info(f"Setting mode {mode_name} on {output_name}")
-            subprocess.check_call(["xrandr", "--output", output_name, "--mode", mode_name])
+            logger.info(f"Setting resolution via scale-from: {width}x{height} on {output_name}")
+            
+            # We use the original mode (native) as the base for scaling
+            base_mode = self.original_mode if self.original_mode else current_mode
+            
+            subprocess.check_call([
+                "xrandr",
+                "--output", output_name,
+                "--mode", base_mode, 
+                "--scale-from", f"{width}x{height}",
+                "--panning", f"{width}x{height}"
+            ])
             
             return True
 
         except Exception as e:
-            logger.error(f"Failed to set resolution via newmode: {e}")
-            # Fallback to scale-from if newmode fails (e.g. hardware limit)
-            try:
-                logger.info("Falling back to scale-from...")
-                subprocess.check_call([
-                    "xrandr",
-                    "--output", output_name,
-                    "--scale-from", f"{width}x{height}",
-                    "--panning", f"{width}x{height}"
-                ])
-                return True
-            except Exception as e2:
-                logger.error(f"Fallback failed: {e2}")
-                return False
+            logger.error(f"Failed to set resolution via scale-from: {e}")
+            return False
 
     def setup_virtual_display(self, width, height, refresh_rate=60):
         """

@@ -33,17 +33,19 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.2D" />
             </intent-filter>
             
             <!-- Quest specific intent filter for VR -->
             <meta-data android:name="com.oculus.vr.focusaware" android:value="true"/>
-            <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|quest3|questpro"/> <!-- I don't know if this is the actually quest pro flag lol -->
+            <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|quest3|questpro"/>
+            <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
             
             <!-- Quest 2D Window Configuration -->
-            <!-- Increase resolution to 2560x1440 for better clarity -->
+            <meta-data android:name="com.oculus.vrshell.supports_free_resizing" android:value="true"/>
+            <meta-data android:name="com.oculus.vrshell.free_form_window" android:value="true"/>
             <meta-data android:name="com.oculus.vrshell.desktop_mode_dims" android:value="1280x720"/>
             <meta-data android:name="com.oculus.vrshell.desktop_dpi" android:value="240"/>
-            <meta-data android:name="com.oculus.vrshell.free_form_window" android:value="true"/>
             
             <layout
                 android:defaultHeight="720dp"

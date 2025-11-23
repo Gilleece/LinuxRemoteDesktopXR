@@ -19,6 +19,8 @@ import org.json.JSONObject
 import org.webrtc.*
 import java.net.URI
 import java.nio.ByteBuffer
+import androidx.constraintlayout.widget.ConstraintLayout
+import androidx.constraintlayout.widget.ConstraintSet
 
 class MainActivity : AppCompatActivity() {
 
@@ -37,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var disconnectButton: Button
     private lateinit var inputLayout: View
     private lateinit var resolutionGroup: RadioGroup
+    private lateinit var rootLayout: ConstraintLayout
     
     // WebRTC & Network
     private lateinit var peerConnectionFactory: PeerConnectionFactory
@@ -69,6 +72,7 @@ class MainActivity : AppCompatActivity() {
         disconnectButton = findViewById(R.id.disconnect_button)
         inputLayout = findViewById(R.id.input_layout)
         resolutionGroup = findViewById(R.id.resolution_group)
+        rootLayout = findViewById(R.id.root_layout)
         
         // Button Listeners
         connectButton.setOnClickListener {
@@ -193,8 +197,8 @@ class MainActivity : AppCompatActivity() {
             .createInitializationOptions()
         PeerConnectionFactory.initialize(options)
         
-        val videoEncoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, true, true)
-        val videoDecoderFactory = DefaultVideoDecoderFactory(eglBase?.eglBaseContext)
+        val videoEncoderFactory = HardwareVideoEncoderFactory(eglBase?.eglBaseContext, true, true)
+        val videoDecoderFactory = HardwareVideoDecoderFactory(eglBase?.eglBaseContext)
 
         peerConnectionFactory = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(videoEncoderFactory)
@@ -231,7 +235,7 @@ class MainActivity : AppCompatActivity() {
                 Log.d(TAG, "Stream added")
                 if (stream?.videoTracks?.isNotEmpty() == true) {
                     val track = stream.videoTracks[0]
-                    track.addSink(surfaceView)
+                    track.addSink(ProxyVideoSink())
                 }
             }
             override fun onRemoveStream(stream: MediaStream?) {}
@@ -399,5 +403,27 @@ class MainActivity : AppCompatActivity() {
         override fun onSetSuccess() {}
         override fun onCreateFailure(s: String?) { Log.e(TAG, "SDP Error: $s") }
         override fun onSetFailure(s: String?) { Log.e(TAG, "SDP Error: $s") }
+    }
+
+    private inner class ProxyVideoSink : VideoSink {
+        override fun onFrame(frame: VideoFrame) {
+            if (frame.buffer.width != streamWidth || frame.buffer.height != streamHeight) {
+                Log.d(TAG, "Video resolution changed: ${frame.buffer.width}x${frame.buffer.height}")
+                streamWidth = frame.buffer.width
+                streamHeight = frame.buffer.height
+                updateVideoLayout(streamWidth, streamHeight)
+            }
+            surfaceView.onFrame(frame)
+        }
+    }
+
+    private fun updateVideoLayout(width: Int, height: Int) {
+        runOnUiThread {
+            val set = ConstraintSet()
+            set.clone(rootLayout)
+            val ratio = "$width:$height"
+            set.setDimensionRatio(surfaceView.id, ratio)
+            set.applyTo(rootLayout)
+        }
     }
 }

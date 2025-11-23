@@ -4,6 +4,6 @@
     "resolution_strategy": "resize_display",
     "virtual_output_name": "HDMI-1",
     "min_bitrate": 2000,
-    "max_bitrate": 20000,
-    "start_bitrate": 5000
+    "max_bitrate": 30000,
+    "start_bitrate": 10000
 }
