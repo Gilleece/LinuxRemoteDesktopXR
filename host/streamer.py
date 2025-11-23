@@ -8,6 +8,7 @@ import threading
 import struct
 import os
 import subprocess
+import json
 
 from pynput import mouse
 
@@ -53,8 +54,9 @@ def detect_hardware():
     return 'SOFTWARE'
 
 class WebRTCStreamer:
-    def __init__(self, signaling_url):
-        self.signaling_url = signaling_url
+    def __init__(self, config):
+        self.config = config
+        self.signaling_url = config['signaling_url']
         self.pipeline = None
         self.webrtcbin = None
         self.session = None
@@ -67,8 +69,14 @@ class WebRTCStreamer:
         self.mouse_listener = None
         self.cursor_packet_count = 0
         self.last_cursor_time = 0
-        self.display_manager = DisplayManager()
+        self.display_manager = DisplayManager(resolution_strategy=config.get('resolution_strategy', 'resize_display'))
         self.running = True
+        self.target_bitrate = config.get('start_bitrate', 5000)
+        self.min_bitrate = config.get('min_bitrate', 2000)
+        self.max_bitrate = config.get('max_bitrate', 20000)
+        self.current_bitrate = self.target_bitrate
+        self.encoder_element = None
+        self.capsfilter_scale = None
         
         # Get screen resolution for normalization
         self.update_screen_resolution()
@@ -118,7 +126,42 @@ class WebRTCStreamer:
                 elif msg_type == 'registered':
                     logger.info("Registered as host.")
                 elif msg_type == 'client_connected':
-                    logger.info(f"Client connected. Using native resolution {self.screen_width}x{self.screen_height}...")
+                    req_width = data.get('width', 0)
+                    req_height = data.get('height', 0)
+                    
+                    if req_width == 0 or req_height == 0:
+                        # Native
+                        width = self.screen_width
+                        height = self.screen_height
+                        logger.info(f"Client requested Native resolution. Using {width}x{height}")
+                        # Restore native if needed
+                        self.display_manager.restore()
+                        time.sleep(1)
+                        self.update_screen_resolution()
+                    else:
+                        width = req_width
+                        height = req_height
+                        logger.info(f"Client requested {width}x{height}")
+                        if self.display_manager.create_and_set_mode(width, height):
+                            time.sleep(2)
+                            self.update_screen_resolution()
+                    
+                    # Update scaling caps if needed (for 'scale_video' strategy)
+                    if self.capsfilter_scale:
+                        target_w = width
+                        target_h = height
+                        if target_w == 0 or target_h == 0:
+                            # If native requested, use current screen res
+                            target_w = self.screen_width
+                            target_h = self.screen_height
+                            
+                        logger.info(f"Setting scaling output to {target_w}x{target_h}")
+                        caps = Gst.Caps.from_string(f"video/x-raw,width={target_w},height={target_h}")
+                        self.capsfilter_scale.set_property("caps", caps)
+
+                    # Calculate dynamic bitrate based on resolution if not set
+                    # But we use config values now, so we just log it.
+                    logger.info(f"Targeting bitrate {self.target_bitrate} Kbps")
                     
                     # Restart pipeline to ensure clean state
                     self.pipeline.set_state(Gst.State.NULL)
@@ -249,60 +292,26 @@ class WebRTCStreamer:
                 # logger.info(f"Sent cursor data: {x}, {y}")
                 pass
 
+    def update_bitrate(self, bitrate_kbps):
+        if not self.encoder_element:
+            return
+        
+        # Clamp
+        bitrate_kbps = max(self.min_bitrate, min(bitrate_kbps, self.max_bitrate))
+        
+        if bitrate_kbps != self.current_bitrate:
+            self.current_bitrate = bitrate_kbps
+            logger.info(f"Adjusting bitrate to {bitrate_kbps} Kbps")
+            try:
+                self.encoder_element.set_property("bitrate", bitrate_kbps)
+            except Exception as e:
+                logger.warning(f"Failed to set bitrate: {e}")
+
     def build_pipeline(self):
         self.pipeline = Gst.Pipeline.new("pipeline")
         vendor = detect_hardware()
         logger.info(f"Detected Hardware Vendor: {vendor}")
 
-        # Common Source: ximagesrc with damage disabled for smooth latency
-        # show-pointer=True because local cursor is unreliable
-        source_str = "ximagesrc use-damage=0 show-pointer=true ! videoconvert ! "
-        
-        encoder_str = ""
-        if vendor == 'NVIDIA':
-            # NVENC
-            encoder_str = (
-                "video/x-raw,format=NV12 ! nvvideoconvert ! "
-                "nvh264enc preset=low-latency-hq zerolatency=true bframes=0 bitrate=5000 ! "
-                "video/x-h264,profile=high-4:4:4"
-            )
-        elif vendor == 'INTEL':
-            # VAAPI (Intel)
-            # Use vaapipostproc for scaling/conversion if possible, or rely on videoconvert
-            # We use videoconvert -> capsfilter(RGBA) -> vaapipostproc -> vaapih264enc based on previous success
-            encoder_str = (
-                "video/x-raw,format=RGBA ! vaapipostproc ! "
-                "vaapih264enc rate-control=cbr bitrate=5000 keyframe-period=30 ! "
-                "video/x-h264,profile=high"
-            )
-        elif vendor == 'AMD':
-            # VAAPI (AMD)
-            encoder_str = (
-                "video/x-raw,format=RGBA ! vaapipostproc ! "
-                "vaapih264enc rate-control=cbr bitrate=5000 keyframe-period=30 ! "
-                "video/x-h264,profile=high"
-            )
-        else: # SOFTWARE
-            # x264: Fallback
-            # Ensure format is compatible (I420)
-            encoder_str = (
-                "video/x-raw,format=I420 ! "
-                "x264enc tune=zerolatency speed-preset=ultrafast bitrate=5000 key-int-max=30 ! "
-                "video/x-h264,profile=high"
-            )
-
-        # Queue for buffering (prevent client starvation)
-        queue_str = "queue max-size-buffers=3 ! "
-
-        # WebRTC Sink
-        # We need to construct the pipeline string and parse it, OR build elements manually.
-        # Building manually is safer for signal connection.
-        # But the user provided a string-based logic.
-        # Let's use gst_parse_launch syntax but add webrtcbin manually?
-        # No, let's build manually to match the class structure.
-        
-        # Re-implementing manual build based on vendor logic:
-        
         try:
             ximagesrc = Gst.ElementFactory.make("ximagesrc", "ximagesrc0")
             ximagesrc.set_property("use-damage", False)
@@ -310,11 +319,35 @@ class WebRTCStreamer:
 
             videoconvert = Gst.ElementFactory.make("videoconvert", "videoconvert0")
             
+            # Scaling (if needed)
+            videoscale = Gst.ElementFactory.make("videoscale", "videoscale0")
+            
             # Queue
             queue = Gst.ElementFactory.make("queue", "queue0")
             queue.set_property("max-size-buffers", 3)
 
-            elements = [ximagesrc, videoconvert]
+            elements = [ximagesrc, videoconvert, videoscale]
+            
+            # Capsfilter for scaling resolution
+            capsfilter_scale = Gst.ElementFactory.make("capsfilter", "capsfilter_scale")
+            self.capsfilter_scale = capsfilter_scale
+            
+            # Determine target resolution for the pipeline
+            # If we are NOT resizing the display, we might need to scale the video
+            target_width = self.screen_width
+            target_height = self.screen_height
+            
+            # If the display manager didn't resize (because of strategy), but we have a requested resolution
+            # We should try to scale to that.
+            # However, for now, let's just rely on the fact that if we didn't resize, self.screen_width is still the native res.
+            # If we want to support "Scale Video" strategy properly, we need to know the *requested* resolution here.
+            # But update_screen_resolution() is called before this.
+            
+            # Let's check if we need to force a specific output resolution
+            # For simplicity in this iteration, we'll just let videoscale handle it if we add caps.
+            # But without caps, it passes through.
+            
+            elements.append(capsfilter_scale)
             
             # Encoder selection
             if vendor in ['INTEL', 'AMD']:
@@ -326,10 +359,11 @@ class WebRTCStreamer:
                 vaapipostproc = Gst.ElementFactory.make("vaapipostproc", "vaapipostproc0")
                 
                 vaapih264enc = Gst.ElementFactory.make("vaapih264enc", "vaapih264enc0")
-                vaapih264enc.set_property("bitrate", 5000)
+                vaapih264enc.set_property("bitrate", self.target_bitrate)
                 vaapih264enc.set_property("rate-control", 2) # CBR
                 vaapih264enc.set_property("keyframe-period", 30)
                 
+                self.encoder_element = vaapih264enc
                 elements.extend([capsfilter, vaapipostproc, queue, vaapih264enc])
                 
             elif vendor == 'NVIDIA':
@@ -341,10 +375,11 @@ class WebRTCStreamer:
                 nvvideoconvert = Gst.ElementFactory.make("nvvideoconvert", "nvvideoconvert0")
                 
                 nvh264enc = Gst.ElementFactory.make("nvh264enc", "nvh264enc0")
-                nvh264enc.set_property("bitrate", 5000)
+                nvh264enc.set_property("bitrate", self.target_bitrate)
                 nvh264enc.set_property("zerolatency", True)
                 nvh264enc.set_property("preset", "low-latency-hq")
                 
+                self.encoder_element = nvh264enc
                 elements.extend([capsfilter, nvvideoconvert, queue, nvh264enc])
                 
             else: # SOFTWARE
@@ -354,11 +389,12 @@ class WebRTCStreamer:
                 capsfilter.set_property("caps", caps)
                 
                 x264enc = Gst.ElementFactory.make("x264enc", "x264enc0")
-                x264enc.set_property("bitrate", 5000)
+                x264enc.set_property("bitrate", self.target_bitrate)
                 x264enc.set_property("tune", "zerolatency")
                 x264enc.set_property("speed-preset", "ultrafast")
                 x264enc.set_property("key-int-max", 30)
                 
+                self.encoder_element = x264enc
                 elements.extend([capsfilter, queue, x264enc])
 
             # Common Payloader and WebRTCBin
@@ -368,7 +404,7 @@ class WebRTCStreamer:
             
             self.webrtcbin = Gst.ElementFactory.make("webrtcbin", "sendrecv")
             self.webrtcbin.set_property("bundle-policy", "max-bundle")
-            self.webrtcbin.set_property("stun-server", "stun://stun.l.google.com:19302")
+            self.webrtcbin.set_property("stun-server", self.config.get('stun_server', "stun://stun.l.google.com:19302"))
             
             elements.extend([rtph264pay, self.webrtcbin])
 
@@ -434,6 +470,17 @@ class WebRTCStreamer:
         t.daemon = True
         t.start()
 
+    def stop(self):
+        self.running = False
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+        if self.ws:
+            asyncio.create_task(self.ws.close())
+        if self.session:
+            asyncio.create_task(self.session.close())
+        if self.mouse_listener:
+            self.mouse_listener.stop()
+
     async def run(self):
         self.start()
         await self.connect_signaling()
@@ -441,25 +488,42 @@ class WebRTCStreamer:
         # Keep running
         while self.running:
             await asyncio.sleep(0.1)
+        
+        # Cleanup
+        self.stop()
 
 async def main():
     parser = argparse.ArgumentParser(description="WebRTC Host Streamer")
-    parser.add_argument('--signaling', default='http://127.0.0.1:8080/ws', help="Signaling server URL")
+    parser.add_argument('--config', default='config.json', help="Path to config file")
     args = parser.parse_args()
 
-    streamer = WebRTCStreamer(args.signaling)
+    # Load config
+    config_path = os.path.join(os.path.dirname(__file__), args.config)
     try:
-        await streamer.run()
-    finally:
-        streamer.display_manager.restore()
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        logger.warning(f"Config file not found at {config_path}, using defaults")
+        config = {
+            "signaling_url": "http://127.0.0.1:8080/ws",
+            "resolution_strategy": "resize_display"
+        }
+
+    while True:
+        logger.info("Starting new session...")
+        streamer = WebRTCStreamer(config)
+        try:
+            await streamer.run()
+        except Exception as e:
+            logger.error(f"Streamer crashed: {e}")
+        finally:
+            streamer.display_manager.restore()
+        
+        logger.info("Session ended. Waiting 2 seconds before restart...")
+        await asyncio.sleep(2)
 
 if __name__ == '__main__':
     try:
         asyncio.run(main())
-        # If we get here, main() finished normally (disconnect)
-        # Restart the process
-        logger.info("Restarting streamer process...")
-        time.sleep(1) # Brief pause
-        os.execv(sys.executable, [sys.executable] + sys.argv)
     except KeyboardInterrupt:
         pass

@@ -24,6 +24,11 @@ class MainActivity : AppCompatActivity() {
 
     private val TAG = "WebRTC_Client"
     
+    companion object {
+        private const val DEFAULT_STUN_SERVER = "stun:stun.l.google.com:19302"
+        private const val DEFAULT_SIGNALING_PORT = 8080
+    }
+    
     // UI Elements
     private lateinit var surfaceView: SurfaceViewRenderer
     private lateinit var cursorView: View
@@ -31,7 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var connectButton: Button
     private lateinit var disconnectButton: Button
     private lateinit var inputLayout: View
-    // private lateinit var resolutionGroup: RadioGroup
+    private lateinit var resolutionGroup: RadioGroup
     
     // WebRTC & Network
     private lateinit var peerConnectionFactory: PeerConnectionFactory
@@ -63,7 +68,7 @@ class MainActivity : AppCompatActivity() {
         connectButton = findViewById(R.id.connect_button)
         disconnectButton = findViewById(R.id.disconnect_button)
         inputLayout = findViewById(R.id.input_layout)
-        // resolutionGroup = findViewById(R.id.resolution_group)
+        resolutionGroup = findViewById(R.id.resolution_group)
         
         // Button Listeners
         connectButton.setOnClickListener {
@@ -150,13 +155,13 @@ class MainActivity : AppCompatActivity() {
             connectButton.visibility = View.GONE
             disconnectButton.visibility = View.VISIBLE
             ipInput.isEnabled = false
-            // resolutionGroup.visibility = View.GONE
+            resolutionGroup.visibility = View.GONE
             resetHideTimer()
         } else {
             connectButton.visibility = View.VISIBLE
             disconnectButton.visibility = View.GONE
             ipInput.isEnabled = true
-            // resolutionGroup.visibility = View.VISIBLE
+            resolutionGroup.visibility = View.VISIBLE
             cursorView.visibility = View.GONE
         }
     }
@@ -197,7 +202,7 @@ class MainActivity : AppCompatActivity() {
             .createPeerConnectionFactory()
             
         val rtcConfig = PeerConnection.RTCConfiguration(
-            listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+            listOf(PeerConnection.IceServer.builder(DEFAULT_STUN_SERVER).createIceServer())
         )
         
         peerConnection = peerConnectionFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -298,24 +303,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectSignaling() {
         val ip = ipInput.text.toString()
-        val url = "ws://$ip:8080/ws"
+        val url = "ws://$ip:$DEFAULT_SIGNALING_PORT/ws"
         val uri = URI(url)
+        
+        // Capture resolution selection
+        var reqWidth = 0
+        var reqHeight = 0
+        val selectedId = resolutionGroup.checkedRadioButtonId
+        if (selectedId == R.id.res_1080p) {
+            reqWidth = 1920
+            reqHeight = 1080
+        } else if (selectedId == R.id.res_1440p) {
+            reqWidth = 2560
+            reqHeight = 1440
+        } else if (selectedId == R.id.res_4k) {
+            reqWidth = 3840
+            reqHeight = 2160
+        }
+        // If native (default), keep 0
         
         webSocketClient = object : WebSocketClient(uri) {
             override fun onOpen(handshakedata: ServerHandshake?) {
                 Log.d(TAG, "WebSocket Connected")
-                // Request native resolution (Host will ignore this and use its current res)
-                var width = 0
-                var height = 0
                 
-                streamWidth = width
-                streamHeight = height
+                streamWidth = reqWidth
+                streamHeight = reqHeight
                 
                 val json = JSONObject()
                 json.put("type", "register")
                 json.put("role", "client")
-                json.put("width", width)
-                json.put("height", height)
+                json.put("width", reqWidth)
+                json.put("height", reqHeight)
                 
                 send(json.toString())
             }

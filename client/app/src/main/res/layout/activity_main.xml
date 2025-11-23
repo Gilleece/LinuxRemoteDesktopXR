@@ -54,7 +54,45 @@
                 android:layout_marginStart="8dp"/>
         </LinearLayout>
 
-        <!-- Resolution selector removed as we are locking to 1440p -->
+        <RadioGroup
+            android:id="@+id/resolution_group"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="8dp">
+
+            <RadioButton
+                android:id="@+id/res_native"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Native"
+                android:textColor="#FFFFFF"
+                android:checked="true"/>
+
+            <RadioButton
+                android:id="@+id/res_1080p"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1080p"
+                android:textColor="#FFFFFF"
+                android:layout_marginStart="8dp"/>
+
+            <RadioButton
+                android:id="@+id/res_1440p"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="1440p"
+                android:textColor="#FFFFFF"
+                android:layout_marginStart="8dp"/>
+
+            <RadioButton
+                android:id="@+id/res_4k"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="4K"
+                android:textColor="#FFFFFF"
+                android:layout_marginStart="8dp"/>
+        </RadioGroup>
     </LinearLayout>
 
     <View

@@ -1,0 +1,8 @@
+{
+    "signaling_url": "http://127.0.0.1:8080/ws",
+    "stun_server": "stun://stun.l.google.com:19302",
+    "resolution_strategy": "scale_video",
+    "min_bitrate": 2000,
+    "max_bitrate": 20000,
+    "start_bitrate": 5000
+}
