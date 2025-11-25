@@ -193,12 +193,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val options = PeerConnectionFactory.InitializationOptions.builder(this)
-            .setEnableInternalTracer(true)
+            .setEnableInternalTracer(false)
             .createInitializationOptions()
         PeerConnectionFactory.initialize(options)
         
         val videoEncoderFactory = HardwareVideoEncoderFactory(eglBase?.eglBaseContext, true, true)
-        val videoDecoderFactory = HardwareVideoDecoderFactory(eglBase?.eglBaseContext)
+        val videoDecoderFactory = DefaultVideoDecoderFactory(eglBase?.eglBaseContext)
 
         peerConnectionFactory = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(videoEncoderFactory)
@@ -409,9 +409,13 @@ class MainActivity : AppCompatActivity() {
         override fun onFrame(frame: VideoFrame) {
             if (frame.buffer.width != streamWidth || frame.buffer.height != streamHeight) {
                 Log.d(TAG, "Video resolution changed: ${frame.buffer.width}x${frame.buffer.height}")
+                
                 streamWidth = frame.buffer.width
                 streamHeight = frame.buffer.height
-                updateVideoLayout(streamWidth, streamHeight)
+                
+                runOnUiThread {
+                    updateVideoLayout(streamWidth, streamHeight)
+                }
             }
             surfaceView.onFrame(frame)
         }

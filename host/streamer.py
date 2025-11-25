@@ -29,29 +29,7 @@ from display_manager import DisplayManager
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-def detect_hardware():
-    """
-    Probes system for available hardware encoding capabilities.
-    Returns: 'NVIDIA', 'INTEL', 'AMD', or 'SOFTWARE'
-    """
-    # 1. Check for NVIDIA
-    try:
-        subprocess.check_call(['nvidia-smi'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return 'NVIDIA'
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        pass
 
-    # 2. Check for VAAPI (Intel/AMD)
-    try:
-        vainfo = subprocess.check_output(['vainfo'], stderr=subprocess.STDOUT).decode()
-        if "VAEntrypointEncSlice" in vainfo:
-            if "Intel" in vainfo or "iHD" in vainfo:
-                return 'INTEL'
-            return 'AMD'
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        pass
-
-    return 'SOFTWARE'
 
 class WebRTCStreamer:
     def __init__(self, config):
@@ -310,6 +288,17 @@ class WebRTCStreamer:
     def update_bitrate(self, bitrate_kbps):
         if not self.encoder_element:
             return
+
+        # If using VAAPI CQP, bitrate control is ignored. 
+        # Only do this check if you want to be technically accurate.
+        try:
+             # Check if we are in CQP mode (rate-control == 1)
+             rc = self.encoder_element.get_property("rate-control")
+             if rc == 1:
+                 logger.debug("Skipping bitrate update: Encoder is in CQP mode.")
+                 return
+        except:
+            pass
         
         # Clamp
         bitrate_kbps = max(self.min_bitrate, min(bitrate_kbps, self.max_bitrate))
@@ -323,101 +312,87 @@ class WebRTCStreamer:
                 logger.warning(f"Failed to set bitrate: {e}")
 
     def build_pipeline(self):
-        self.pipeline = Gst.Pipeline.new("pipeline")
-        vendor = detect_hardware()
-        logger.info(f"Detected Hardware Vendor: {vendor}")
+        """
+        Attempts to build the pipeline using available encoders in order of preference:
+        1. NVIDIA (NVENC)
+        2. VAAPI (Intel/AMD)
+        3. Software (x264)
 
+        Previously would try checking what was available before connecting but too many variables so just easier to quickly try each encoder in order of preference. 
+        """
+        encoders_to_try = ['nvidia', 'vaapi', 'software']
+        
+        for encoder_type in encoders_to_try:
+            logger.info(f"Attempting to initialize {encoder_type.upper()} encoder...")
+            if self.attempt_pipeline_creation(encoder_type):
+                logger.info(f"Successfully initialized {encoder_type.upper()} pipeline.")
+                return
+            else:
+                logger.warning(f"Failed to initialize {encoder_type.upper()} encoder. Moving onto next encoder.")
+                # Clean up partial pipeline if it exists
+                if self.pipeline:
+                    self.pipeline.set_state(Gst.State.NULL)
+                    self.pipeline = None
+        
+        logger.error("Failed to initialize ANY encoder pipeline, brillant. Exiting.")
+        sys.exit(1)
+
+    def attempt_pipeline_creation(self, encoder_type):
+        self.pipeline = Gst.Pipeline.new("pipeline")
+        
         try:
+            # Common Elements
             ximagesrc = Gst.ElementFactory.make("ximagesrc", "ximagesrc0")
+            if not ximagesrc: raise Exception("Failed to create ximagesrc")
             ximagesrc.set_property("use-damage", False)
             ximagesrc.set_property("show-pointer", True)
 
             videoconvert = Gst.ElementFactory.make("videoconvert", "videoconvert0")
+            if not videoconvert: raise Exception("Failed to create videoconvert")
             
             # Scaling (if needed)
             videoscale = Gst.ElementFactory.make("videoscale", "videoscale0")
+            if not videoscale: raise Exception("Failed to create videoscale")
             
             # Queue
             queue = Gst.ElementFactory.make("queue", "queue0")
-            queue.set_property("max-size-buffers", 3)
+            if not queue: raise Exception("Failed to create queue")
+            queue.set_property("max-size-buffers", 0)
+            queue.set_property("max-size-time", 100 * 1000 * 1000)
+            queue.set_property("max-size-bytes", 0)
 
-            elements = [ximagesrc, videoconvert, videoscale]
-            
+            # Cap framerate
+            caps_rate = Gst.ElementFactory.make("capsfilter", "caps_rate")
+            rate_caps = Gst.Caps.from_string("video/x-raw,framerate=30/1") 
+            caps_rate.set_property("caps", rate_caps)
+
             # Capsfilter for scaling resolution
             capsfilter_scale = Gst.ElementFactory.make("capsfilter", "capsfilter_scale")
+            if not capsfilter_scale: raise Exception("Failed to create capsfilter_scale")
             self.capsfilter_scale = capsfilter_scale
+
+            elements = [ximagesrc, videoconvert, videoscale, queue, caps_rate, capsfilter_scale]
             
-            # Determine target resolution for the pipeline
-            # If we are NOT resizing the display, we might need to scale the video
-            target_width = self.screen_width
-            target_height = self.screen_height
-            
-            # If the display manager didn't resize (because of strategy), but we have a requested resolution
-            # We should try to scale to that.
-            # However, for now, let's just rely on the fact that if we didn't resize, self.screen_width is still the native res.
-            # If we want to support "Scale Video" strategy properly, we need to know the *requested* resolution here.
-            # But update_screen_resolution() is called before this.
-            
-            # Let's check if we need to force a specific output resolution
-            # For simplicity in this iteration, we'll just let videoscale handle it if we add caps.
-            # But without caps, it passes through.
-            
-            elements.append(capsfilter_scale)
-            
-            # Encoder selection
-            if vendor in ['INTEL', 'AMD']:
-                # VAAPI path
-                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
-                caps = Gst.Caps.from_string("video/x-raw,format=RGBA") # Optimized path
-                capsfilter.set_property("caps", caps)
-                
-                vaapipostproc = Gst.ElementFactory.make("vaapipostproc", "vaapipostproc0")
-                
-                vaapih264enc = Gst.ElementFactory.make("vaapih264enc", "vaapih264enc0")
-                vaapih264enc.set_property("bitrate", self.target_bitrate)
-                vaapih264enc.set_property("rate-control", 2) # CBR
-                vaapih264enc.set_property("keyframe-period", 30)
-                
-                self.encoder_element = vaapih264enc
-                elements.extend([capsfilter, vaapipostproc, queue, vaapih264enc])
-                
-            elif vendor == 'NVIDIA':
-                # NVENC path (simplified)
-                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
-                caps = Gst.Caps.from_string("video/x-raw,format=NV12")
-                capsfilter.set_property("caps", caps)
-                
-                nvvideoconvert = Gst.ElementFactory.make("nvvideoconvert", "nvvideoconvert0")
-                
-                nvh264enc = Gst.ElementFactory.make("nvh264enc", "nvh264enc0")
-                nvh264enc.set_property("bitrate", self.target_bitrate)
-                nvh264enc.set_property("zerolatency", True)
-                nvh264enc.set_property("preset", "low-latency-hq")
-                
-                self.encoder_element = nvh264enc
-                elements.extend([capsfilter, nvvideoconvert, queue, nvh264enc])
-                
-            else: # SOFTWARE
-                # x264 path
-                capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter0")
-                caps = Gst.Caps.from_string("video/x-raw,format=I420")
-                capsfilter.set_property("caps", caps)
-                
-                x264enc = Gst.ElementFactory.make("x264enc", "x264enc0")
-                x264enc.set_property("bitrate", self.target_bitrate)
-                x264enc.set_property("tune", "zerolatency")
-                x264enc.set_property("speed-preset", "ultrafast")
-                x264enc.set_property("key-int-max", 30)
-                
-                self.encoder_element = x264enc
-                elements.extend([capsfilter, queue, x264enc])
+            # Encoder Specifics
+            if encoder_type == 'nvidia':
+                self.setup_nvidia_encoder(elements)
+            elif encoder_type == 'vaapi':
+                self.setup_vaapi_encoder(elements)
+            elif encoder_type == 'software':
+                self.setup_software_encoder(elements)
+            else:
+                raise Exception(f"Unknown encoder type: {encoder_type}")
 
             # Common Payloader and WebRTCBin
             rtph264pay = Gst.ElementFactory.make("rtph264pay", "rtph264pay0")
-            rtph264pay.set_property("config-interval", 1)
-            rtph264pay.set_property("mtu", 1400)
+            if not rtph264pay: raise Exception("Failed to create rtph264pay")
+            rtph264pay.set_property("config-interval", -1) # Don't send SPS/PPS repeatedly unless asked
+            rtph264pay.set_property("mtu", 1200) # Slightly lower MTU helps with WebRTC overhead
+            rtph264pay.set_property("aggregate-mode", 1) # Zero-latency packetization
+            rtph264pay.set_property("perfect-rtptime", True)
             
             self.webrtcbin = Gst.ElementFactory.make("webrtcbin", "sendrecv")
+            if not self.webrtcbin: raise Exception("Failed to create webrtcbin")
             self.webrtcbin.set_property("bundle-policy", "max-bundle")
             self.webrtcbin.set_property("stun-server", self.config.get('stun_server', "stun://stun.l.google.com:19302"))
             
@@ -430,12 +405,89 @@ class WebRTCStreamer:
             # Link elements
             for i in range(len(elements) - 1):
                 if not elements[i].link(elements[i+1]):
-                    logger.error(f"Failed to link element {elements[i].get_name()} to {elements[i+1].get_name()}")
-                    return
+                    raise Exception(f"Failed to link element {elements[i].get_name()} to {elements[i+1].get_name()}")
 
-        except (Exception, GLib.GError) as e:
-            logger.error(f"Failed to build pipeline: {e}")
-            sys.exit(1)
+            return True
+
+        except Exception as e:
+            logger.warning(f"{encoder_type} encoder not available on this system: {e}")
+            return False
+
+    def setup_nvidia_encoder(self, elements):
+        capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter_enc_in")
+        caps = Gst.Caps.from_string("video/x-raw,format=NV12")
+        capsfilter.set_property("caps", caps)
+        
+        nvvideoconvert = Gst.ElementFactory.make("nvvideoconvert", "nvvideoconvert0")
+        if not nvvideoconvert: raise Exception("nvvideoconvert not found")
+        
+        nvh264enc = Gst.ElementFactory.make("nvh264enc", "nvh264enc0")
+        if not nvh264enc: raise Exception("nvh264enc not found")
+        
+        nvh264enc.set_property("bitrate", self.target_bitrate)
+        nvh264enc.set_property("zerolatency", True)
+        nvh264enc.set_property("preset", "low-latency-hq")
+        
+        self.encoder_element = nvh264enc
+        
+        # Queue before encoder is good practice
+        queue_enc = Gst.ElementFactory.make("queue", "queue_enc")
+        
+        elements.extend([capsfilter, nvvideoconvert, queue_enc, nvh264enc])
+
+    def setup_vaapi_encoder(self, elements):
+        # Create capsfilter for format conversion
+        capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter_enc_in")
+        caps = Gst.Caps.from_string("video/x-raw,format=RGBA")
+        capsfilter.set_property("caps", caps)
+        
+        # Create VAAPI postprocessor
+        vaapipostproc = Gst.ElementFactory.make("vaapipostproc", "vaapipostproc0")
+        if not vaapipostproc: raise Exception("vaapipostproc not found")
+        
+        # Create VAAPI H264 encoder
+        vaapih264enc = Gst.ElementFactory.make("vaapih264enc", "vaapih264enc0")
+        if not vaapih264enc: raise Exception("vaapih264enc not found")
+        
+        # Configure encoder for Constant Quality mode
+        rate_control = 1  # CQP (Constant Quality)
+        vaapih264enc.set_property("rate-control", rate_control)
+        
+        quality_level = 3  # 1-7 scale for VAAPI, lower is better
+        vaapih264enc.set_property("quality-level", quality_level)
+        
+        keyframe_period = 120
+        vaapih264enc.set_property("keyframe-period", keyframe_period)
+
+        # Queue before encoder
+        queue_enc = Gst.ElementFactory.make("queue", "queue_enc")
+        queue_enc.set_property("max-size-buffers", 0) 
+        queue_enc.set_property("max-size-time", 100 * 1000 * 1000)
+        queue_enc.set_property("max-size-bytes", 0)
+        queue_enc.set_property("leaky", 2)
+        
+        self.encoder_element = vaapih264enc        
+        elements.extend([capsfilter, vaapipostproc, queue_enc, vaapih264enc])
+
+    def setup_software_encoder(self, elements):
+        capsfilter = Gst.ElementFactory.make("capsfilter", "capsfilter_enc_in")
+        caps = Gst.Caps.from_string("video/x-raw,format=I420")
+        capsfilter.set_property("caps", caps)
+        
+        x264enc = Gst.ElementFactory.make("x264enc", "x264enc0")
+        if not x264enc: raise Exception("x264enc not found")
+        
+        x264enc.set_property("bitrate", self.target_bitrate)
+        x264enc.set_property("tune", "zerolatency")
+        x264enc.set_property("speed-preset", "ultrafast")
+        x264enc.set_property("key-int-max", 30)
+        
+        self.encoder_element = x264enc
+        
+        # Queue before encoder
+        queue_enc = Gst.ElementFactory.make("queue", "queue_enc")
+        
+        elements.extend([capsfilter, queue_enc, x264enc])
 
         self.webrtcbin.connect('on-ice-candidate', self.on_ice_candidate)
         self.webrtcbin.connect('on-negotiation-needed', self.on_negotiation_needed)
