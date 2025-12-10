@@ -15,9 +15,5 @@ On the Meta Quest, this allows you to mirror your PC display as a 2D panel that 
 
 This project is intended for local network use only, assuming your keyboard and mouse remain connected to the host PC.
 
-## Current Features
-TBD
-
-## How to Use
-
-TBD
+## Current State
+This does work as is but the visual quality is limited by the resolution allowed in a standard 2D panel on a Quest headset, I have not test with other headsets to see if performance is any better. For now this is abandoned, if a higher resolution panel option becomes available then it would make sense to resume this and I will do so then. Feel free to fork or do with as you please. 
